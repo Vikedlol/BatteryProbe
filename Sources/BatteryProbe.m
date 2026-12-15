@@ -16,6 +16,7 @@ static NSString *const kFrameworkPath =
 @interface ProbeObserver : NSObject
 @property (nonatomic, copy) void (^handler)(void);
 @property (nonatomic, strong) NSMutableArray<NSString *> *calls;
+@property (atomic, strong) NSArray *latestDevices;   // last array received in a callback
 @end
 
 static Protocol *ObserverProtocol(void) {
@@ -55,11 +56,23 @@ static BOOL LooksRelevant(SEL sel) {
 }
 
 - (void)forwardInvocation:(NSInvocation *)inv {
-    NSString *entry = [NSString stringWithFormat:@"%@ called %@",
+    NSString *argInfo = @"";
+    NSMethodSignature *sig = inv.methodSignature;
+    if (sig.numberOfArguments > 2 && [sig getArgumentTypeAtIndex:2][0] == '@') {
+        __unsafe_unretained id arg = nil;
+        [inv getArgument:&arg atIndex:2];
+        if ([arg isKindOfClass:[NSArray class]]) {
+            self.latestDevices = [(NSArray *)arg copy];
+            argInfo = [NSString stringWithFormat:@" · NSArray count=%lu", (unsigned long)[(NSArray *)arg count]];
+        } else {
+            argInfo = [NSString stringWithFormat:@" · arg %@", arg ? NSStringFromClass([arg class]) : @"nil"];
+        }
+    }
+    NSString *entry = [NSString stringWithFormat:@"%@ called %@%@",
                        [NSDateFormatter localizedStringFromDate:[NSDate date]
                                                       dateStyle:NSDateFormatterNoStyle
                                                       timeStyle:NSDateFormatterMediumStyle],
-                       NSStringFromSelector(inv.selector)];
+                       NSStringFromSelector(inv.selector), argInfo];
     @synchronized (self) {
         [self.calls addObject:entry];
         if (self.calls.count > 30) [self.calls removeObjectAtIndex:0];
@@ -73,6 +86,7 @@ static BOOL LooksRelevant(SEL sel) {
 static id gController;
 static NSString *gControllerSource = @"none";
 static ProbeObserver *gObserver;
+static NSString *gDeviceSource = @"not read yet";
 
 @implementation BatteryProbe
 
@@ -113,7 +127,12 @@ static ProbeObserver *gObserver;
     SEL sel = NSSelectorFromString(@"connectedDevices");
     if (![controller respondsToSelector:sel]) return @[];
     id result = ((id (*)(id, SEL))objc_msgSend)(controller, sel);
-    return [result isKindOfClass:[NSArray class]] ? result : @[];
+    NSArray *fromController = [result isKindOfClass:[NSArray class]] ? result : @[];
+    if (fromController.count > 0) { gDeviceSource = @"controller.connectedDevices"; return fromController; }
+    NSArray *fromCallback = gObserver.latestDevices;
+    if (fromCallback.count > 0) { gDeviceSource = @"connectedDevicesDidChange: argument"; return fromCallback; }
+    gDeviceSource = @"none (both empty)";
+    return @[];
 }
 
 static NSString *Describe(id value) {
@@ -174,7 +193,9 @@ static id SafeValue(id obj, NSString *key) {
         log.title = @"[observer log]";
         log.percent = -1;
         @synchronized (gObserver) {
-            log.lines = gObserver.calls.count ? [gObserver.calls copy] : @[@"no callbacks yet"];
+            NSMutableArray *l = [NSMutableArray arrayWithObject:[@"device source: " stringByAppendingString:gDeviceSource]];
+            [l addObjectsFromArray:gObserver.calls.count ? gObserver.calls : @[@"no callbacks yet"]];
+            log.lines = l;
         }
         [out addObject:log];
     }

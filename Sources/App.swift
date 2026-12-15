@@ -46,6 +46,7 @@ final class ProbeModel: ObservableObject {
 
 struct ContentView: View {
     @StateObject private var model = ProbeModel()
+    @StateObject private var ble = BLEProbe()
     @State private var copied = false
 
     var body: some View {
@@ -80,6 +81,13 @@ struct ContentView: View {
                     }
                 }
 
+                Section("Bluetooth LE (0x180F battery, 0x180A device info)") {
+                    Button("Rescan connected peripherals") { ble.rescan() }
+                    ForEach(Array(ble.lines.enumerated()), id: \.offset) { _, line in
+                        Text(line).font(.caption.monospaced()).textSelection(.enabled)
+                    }
+                }
+
                 Section("Class info") {
                     DisclosureGroup("Methods") {
                         Text(model.classInfo).font(.caption2.monospaced()).textSelection(.enabled)
@@ -94,6 +102,7 @@ struct ContentView: View {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button(copied ? "Copied" : "Copy report") {
                         UIPasteboard.general.string = model.report
+                            + "\n--- bluetooth ---\n" + ble.lines.joined(separator: "\n")
                         copied = true
                     }
                 }

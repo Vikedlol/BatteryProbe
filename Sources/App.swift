@@ -84,6 +84,7 @@ struct ContentView: View {
                 Section("Bluetooth LE (0x180F battery, 0x180A device info)") {
                     Button("Rescan connected peripherals") { ble.rescan() }
                     Button("Scan advertisements (20 s)") { ble.scanAdvertisements() }
+                    Button("Connect AirPods (AllMyBatteries ID)") { ble.connectAllMyBatteriesDevice() }
                     ForEach(Array(ble.lines.enumerated()), id: \.offset) { _, line in
                         Text(line).font(.caption.monospaced()).textSelection(.enabled)
                     }

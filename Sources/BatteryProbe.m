@@ -171,11 +171,24 @@ static ProbeDevice *BluetoothManagerReport(void) {
         pd.lines = l;
         return pd;
     }
+    // The manager attaches to bluetoothd asynchronously on its shared-instance queue.
+    static BOOL queueSet = NO;
+    SEL setQueue = NSSelectorFromString(@"setSharedInstanceQueue:");
+    if (!queueSet && [bmCls respondsToSelector:setQueue]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(bmCls, setQueue, dispatch_get_main_queue());
+        queueSet = YES;
+    }
+    [l addObject:[NSString stringWithFormat:@"sharedInstanceQueue set: %@", queueSet ? @"yes" : @"no (selector missing)"]];
     id bm = ((id (*)(id, SEL))objc_msgSend)(bmCls, shared);
     [l addObject:[NSString stringWithFormat:@"sharedInstance = %@", bm ? NSStringFromClass([bm class]) : @"nil"]];
+    SEL lastErr = NSSelectorFromString(@"lastInitError");
+    if ([bmCls respondsToSelector:lastErr]) {
+        id err = ((id (*)(id, SEL))objc_msgSend)(bmCls, lastErr);
+        [l addObject:[NSString stringWithFormat:@"lastInitError = %@", Describe(err)]];
+    }
     if (!bm) { pd.lines = l; return pd; }
 
-    for (NSString *k in @[@"available", @"enabled", @"powered", @"connected"]) {
+    for (NSString *k in @[@"available", @"enabled", @"powered", @"connected", @"bluetoothState", @"powerState"]) {
         if ([bm respondsToSelector:NSSelectorFromString(k)]) {
             [l addObject:[NSString stringWithFormat:@"%@ = %@", k, Describe(SafeValue(bm, k))]];
         }
@@ -208,7 +221,8 @@ static ProbeDevice *BluetoothManagerReport(void) {
             NSString *n = NSStringFromSelector(method_getName(ms[i]));
             if ([n containsString:@":"]) continue;
             NSString *lc = n.lowercaseString;
-            if (!([lc containsString:@"batter"] || [lc containsString:@"case"] || [lc isEqualToString:@"connected"])) continue;
+            if (!([lc containsString:@"batter"] || [lc containsString:@"case"] || [lc isEqualToString:@"connected"]
+                  || [lc isEqualToString:@"isgenuineairpods"] || [lc isEqualToString:@"productname"])) continue;
             char rt[64] = {0};
             method_getReturnType(ms[i], rt, sizeof rt);
             if (rt[0] == 0 || strchr("cCBiIsSlLqQfd@", rt[0]) == NULL) continue;

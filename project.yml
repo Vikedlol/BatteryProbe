@@ -18,6 +18,7 @@ targets:
         CFBundleShortVersionString: "0.1"
         CFBundleVersion: "1"
         UILaunchScreen: {}
+        NSBluetoothAlwaysUsageDescription: "BatteryProbe reads the battery level of connected Bluetooth accessories."
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
     settings:

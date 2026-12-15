@@ -187,6 +187,37 @@ static id SafeValue(id obj, NSString *key) {
         [out addObject:pd];
     }
 
+    // Second entry point: +[BCBatteryDeviceController _sharedPowerSourceController].
+    Class ctrlCls = NSClassFromString(@"BCBatteryDeviceController");
+    SEL pscSel = NSSelectorFromString(@"_sharedPowerSourceController");
+    if (ctrlCls && [ctrlCls respondsToSelector:pscSel]) {
+        ProbeDevice *psc = [ProbeDevice new];
+        psc.title = @"[_sharedPowerSourceController]";
+        psc.percent = -1;
+        NSMutableArray<NSString *> *l = [NSMutableArray array];
+        id pc = ((id (*)(id, SEL))objc_msgSend)(ctrlCls, pscSel);
+        [l addObject:[NSString stringWithFormat:@"returned %@%@", pc ? NSStringFromClass([pc class]) : @"nil",
+                      pc == gController ? @" (same as -init controller)" : @""]];
+        SEL cd = NSSelectorFromString(@"connectedDevices");
+        if (pc && [pc respondsToSelector:cd]) {
+            id arr = ((id (*)(id, SEL))objc_msgSend)(pc, cd);
+            if ([arr isKindOfClass:[NSArray class]]) {
+                [l addObject:[NSString stringWithFormat:@"connectedDevices count=%lu", (unsigned long)[(NSArray *)arr count]]];
+                for (id d in (NSArray *)arr) {
+                    [l addObject:[NSString stringWithFormat:@"%@ · %@%% · charging=%@ · %@",
+                                  Describe(SafeValue(d, @"name")), Describe(SafeValue(d, @"percentCharge")),
+                                  Describe(SafeValue(d, @"charging")), NSStringFromClass([d class])]];
+                }
+            } else {
+                [l addObject:[NSString stringWithFormat:@"connectedDevices -> %@", Describe(arr)]];
+            }
+        } else {
+            [l addObject:@"does not respond to connectedDevices"];
+        }
+        psc.lines = l;
+        [out addObject:psc];
+    }
+
     // Observer call log is shown as a pseudo-device so it lands in the UI and the report.
     if (gObserver) {
         ProbeDevice *log = [ProbeDevice new];
@@ -268,8 +299,22 @@ static void AppendMethods(NSMutableString *s, Class cls, BOOL meta) {
     SEL sel = NSSelectorFromString(@"addBatteryDeviceObserver:queue:");
     if ([controller respondsToSelector:sel]) {
         ((void (*)(id, SEL, id, id))objc_msgSend)(controller, sel, gObserver, dispatch_get_main_queue());
-        return [NSString stringWithFormat:@"controller via %@ · addBatteryDeviceObserver:queue: registered · %@",
-                gControllerSource, protoInfo];
+
+        // Also observe the power-source controller, if it is a different object.
+        NSString *pscInfo = @"psc: n/a";
+        SEL pscSel = NSSelectorFromString(@"_sharedPowerSourceController");
+        Class ctrlCls = NSClassFromString(@"BCBatteryDeviceController");
+        if ([ctrlCls respondsToSelector:pscSel]) {
+            id pc = ((id (*)(id, SEL))objc_msgSend)(ctrlCls, pscSel);
+            if (pc && pc != controller && [pc respondsToSelector:sel]) {
+                ((void (*)(id, SEL, id, id))objc_msgSend)(pc, sel, gObserver, dispatch_get_main_queue());
+                pscInfo = @"psc: observer registered";
+            } else {
+                pscInfo = pc ? @"psc: same object or no observer API" : @"psc: nil";
+            }
+        }
+        return [NSString stringWithFormat:@"controller via %@ · addBatteryDeviceObserver:queue: registered · %@ · %@",
+                gControllerSource, protoInfo, pscInfo];
     }
     return [NSString stringWithFormat:@"controller via %@ · addBatteryDeviceObserver:queue: missing · %@",
             gControllerSource, protoInfo];

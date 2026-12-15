@@ -86,6 +86,27 @@ final class BLEProbe: NSObject, ObservableObject, CBCentralManagerDelegate, CBPe
         log("retrieveConnectedPeripherals over \(probeServices.count) services: \(hits.isEmpty ? "nothing" : hits.joined(separator: ", "))")
     }
 
+    /// Connect to the AirPods peripheral that AllMyBatteries shows (ID taken from its "More Info" screen).
+    func connectAllMyBatteriesDevice() {
+        guard central.state == .poweredOn else {
+            log("central not powered on (state \(central.state.rawValue))")
+            return
+        }
+        guard let id = UUID(uuidString: "B8C56355-7BB3-267D-D5A0-F5E8F8AE7E4E") else { return }
+        let found = central.retrievePeripherals(withIdentifiers: [id])
+        log("retrievePeripherals(B8C56355…): \(found.count)")
+        for p in found {
+            log("  \(name(p)) state=\(p.state.rawValue)")
+            peripherals[p.identifier] = p
+            p.delegate = self
+            if p.state == .connected {
+                p.discoverServices(nil)
+            } else {
+                central.connect(p)
+            }
+        }
+    }
+
     // MARK: 2. Advertisement scan
 
     func scanAdvertisements(seconds: TimeInterval = 20) {
@@ -139,6 +160,13 @@ final class BLEProbe: NSObject, ObservableObject, CBCentralManagerDelegate, CBPe
         if let cn = ad[CBAdvertisementDataIsConnectable] as? NSNumber { s.connectable = cn.boolValue }
         seen[p.identifier] = s
 
+        if let n = s.name, n.localizedCaseInsensitiveContains("airpods"), peripherals[p.identifier] == nil {
+            peripherals[p.identifier] = p
+            p.delegate = self
+            log("connecting to \(name(p)) found in scan")
+            central.connect(p)
+        }
+
         if let mfr = s.mfr, mfr.hasPrefix("4c0007"), isNew || mfr != previousMfr {
             log("Apple proximity-pairing [\(p.identifier.uuidString.prefix(8))] rssi=\(s.rssi): \(mfr)")
         }
@@ -166,11 +194,19 @@ final class BLEProbe: NSObject, ObservableObject, CBCentralManagerDelegate, CBPe
     }
 
     func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor s: CBService, error: Error?) {
-        let ids = (s.characteristics ?? []).map { $0.uuid.uuidString }
-        log("\(name(p)) \(s.uuid.uuidString) chars: [\(ids.joined(separator: ", "))]")
+        let ids = (s.characteristics ?? []).map { "\($0.uuid.uuidString)(p=\($0.properties.rawValue))" }
+        log("\(name(p)) \(s.uuid.uuidString) chars: [\(ids.joined(separator: ", "))]\(error.map { " error: \($0.localizedDescription)" } ?? "")")
         for ch in s.characteristics ?? [] {
             if ch.properties.contains(.read) { p.readValue(for: ch) }
-            if ch.uuid == batteryLevel && ch.properties.contains(.notify) { p.setNotifyValue(true, for: ch) }
+            if ch.properties.contains(.notify) || ch.properties.contains(.indicate) { p.setNotifyValue(true, for: ch) }
+        }
+    }
+
+    func peripheral(_ p: CBPeripheral, didUpdateNotificationStateFor ch: CBCharacteristic, error: Error?) {
+        if let error {
+            log("\(name(p)) notify \(ch.uuid.uuidString) error: \(error.localizedDescription)")
+        } else {
+            log("\(name(p)) notify \(ch.uuid.uuidString) on=\(ch.isNotifying)")
         }
     }
 

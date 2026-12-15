@@ -9,6 +9,71 @@ static NSString *const kFrameworkPath =
 @implementation ProbeDevice
 @end
 
+#pragma mark - Observer
+
+/// Registered with -addBatteryDeviceObserver:queue:. Answers YES to any device/battery related
+/// selector and logs every call, so we learn the real callback names on this iOS version.
+@interface ProbeObserver : NSObject
+@property (nonatomic, copy) void (^handler)(void);
+@property (nonatomic, strong) NSMutableArray<NSString *> *calls;
+@end
+
+static Protocol *ObserverProtocol(void) {
+    return objc_getProtocol("BCBatteryDeviceObserving");
+}
+
+@implementation ProbeObserver
+
+- (instancetype)init {
+    if ((self = [super init])) _calls = [NSMutableArray array];
+    return self;
+}
+
+static BOOL LooksRelevant(SEL sel) {
+    NSString *n = NSStringFromSelector(sel).lowercaseString;
+    return [n containsString:@"device"] || [n containsString:@"batter"] || [n containsString:@"power"];
+}
+
+- (BOOL)respondsToSelector:(SEL)sel {
+    return [super respondsToSelector:sel] || LooksRelevant(sel);
+}
+
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)sel {
+    NSMethodSignature *sig = [super methodSignatureForSelector:sel];
+    if (sig) return sig;
+    Protocol *proto = ObserverProtocol();
+    if (proto) {
+        for (int req = 0; req < 2; req++) {
+            struct objc_method_description d = protocol_getMethodDescription(proto, sel, req == 0, YES);
+            if (d.types) return [NSMethodSignature signatureWithObjCTypes:d.types];
+        }
+    }
+    NSUInteger args = [[NSStringFromSelector(sel) componentsSeparatedByString:@":"] count] - 1;
+    NSMutableString *types = [NSMutableString stringWithString:@"v@:"];
+    for (NSUInteger i = 0; i < args; i++) [types appendString:@"@"];
+    return [NSMethodSignature signatureWithObjCTypes:types.UTF8String];
+}
+
+- (void)forwardInvocation:(NSInvocation *)inv {
+    NSString *entry = [NSString stringWithFormat:@"%@ called %@",
+                       [NSDateFormatter localizedStringFromDate:[NSDate date]
+                                                      dateStyle:NSDateFormatterNoStyle
+                                                      timeStyle:NSDateFormatterMediumStyle],
+                       NSStringFromSelector(inv.selector)];
+    @synchronized (self) {
+        [self.calls addObject:entry];
+        if (self.calls.count > 30) [self.calls removeObjectAtIndex:0];
+    }
+    void (^h)(void) = self.handler;
+    if (h) dispatch_async(dispatch_get_main_queue(), h);
+}
+
+@end
+
+static id gController;
+static NSString *gControllerSource = @"none";
+static ProbeObserver *gObserver;
+
 @implementation BatteryProbe
 
 #pragma mark - Loading
@@ -26,11 +91,18 @@ static NSString *const kFrameworkPath =
 }
 
 + (nullable id)controller {
+    if (gController) return gController;
     Class ctrl = NSClassFromString(@"BCBatteryDeviceController");
     if (!ctrl) return nil;
     SEL shared = NSSelectorFromString(@"sharedInstance");
-    if (![ctrl respondsToSelector:shared]) return nil;
-    return ((id (*)(id, SEL))objc_msgSend)(ctrl, shared);
+    if ([ctrl respondsToSelector:shared]) {
+        gController = ((id (*)(id, SEL))objc_msgSend)(ctrl, shared);
+        gControllerSource = @"+sharedInstance";
+    } else {
+        gController = [[ctrl alloc] init];
+        gControllerSource = @"-init";
+    }
+    return gController;
 }
 
 #pragma mark - Reading
@@ -95,6 +167,17 @@ static id SafeValue(id obj, NSString *key) {
 
         [out addObject:pd];
     }
+
+    // Observer call log is shown as a pseudo-device so it lands in the UI and the report.
+    if (gObserver) {
+        ProbeDevice *log = [ProbeDevice new];
+        log.title = @"[observer log]";
+        log.percent = -1;
+        @synchronized (gObserver) {
+            log.lines = gObserver.calls.count ? [gObserver.calls copy] : @[@"no callbacks yet"];
+        }
+        [out addObject:log];
+    }
     return out;
 }
 
@@ -122,6 +205,30 @@ static void AppendMethods(NSMutableString *s, Class cls, BOOL meta) {
         AppendMethods(s, cls, NO);
         [s appendString:@"\n"];
     }
+
+    // Protocols from BatteryCenter (reveals the observer callback names).
+    unsigned int pcount = 0;
+    Protocol * __unsafe_unretained *protos = objc_copyProtocolList(&pcount);
+    NSMutableArray<NSString *> *pnames = [NSMutableArray array];
+    for (unsigned int i = 0; i < pcount; i++) {
+        NSString *pn = NSStringFromProtocol(protos[i]);
+        if ([pn hasPrefix:@"BC"]) [pnames addObject:pn];
+    }
+    [pnames sortUsingSelector:@selector(compare:)];
+    for (NSString *pn in pnames) {
+        Protocol *p = NSProtocolFromString(pn);
+        [s appendFormat:@"@protocol %@\n", pn];
+        for (int req = 0; req < 2; req++) {
+            unsigned int mcount = 0;
+            struct objc_method_description *ms = protocol_copyMethodDescriptionList(p, req == 0, YES, &mcount);
+            for (unsigned int j = 0; j < mcount; j++) {
+                [s appendFormat:@"  %@ %@ %s\n", req == 0 ? @"required" : @"optional",
+                 NSStringFromSelector(ms[j].name), ms[j].types];
+            }
+            free(ms);
+        }
+    }
+    free(protos);
     return s;
 }
 
@@ -129,18 +236,22 @@ static void AppendMethods(NSMutableString *s, Class cls, BOOL meta) {
 
 + (NSString *)startObserving:(void (^)(void))handler {
     id controller = [self controller];
-    if (!controller) return @"observer: no controller";
+    if (!controller) return @"observer: BCBatteryDeviceController class missing";
 
-    // iOS 14+: -addDeviceChangeHandler:withIdentifier:
-    SEL sel = NSSelectorFromString(@"addDeviceChangeHandler:withIdentifier:");
+    Protocol *proto = ObserverProtocol();
+    if (proto) class_addProtocol([ProbeObserver class], proto);
+    gObserver = [ProbeObserver new];
+    gObserver.handler = handler;
+
+    NSString *protoInfo = proto ? @"protocol BCBatteryDeviceObserving found" : @"protocol BCBatteryDeviceObserving not found";
+    SEL sel = NSSelectorFromString(@"addBatteryDeviceObserver:queue:");
     if ([controller respondsToSelector:sel]) {
-        void (^block)(id) = ^(id devices) {
-            dispatch_async(dispatch_get_main_queue(), handler);
-        };
-        ((void (*)(id, SEL, id, id))objc_msgSend)(controller, sel, block, @"cc.andpast.batteryprobe");
-        return @"observer: addDeviceChangeHandler registered";
+        ((void (*)(id, SEL, id, id))objc_msgSend)(controller, sel, gObserver, dispatch_get_main_queue());
+        return [NSString stringWithFormat:@"controller via %@ · addBatteryDeviceObserver:queue: registered · %@",
+                gControllerSource, protoInfo];
     }
-    return @"observer: addDeviceChangeHandler not available (polling only)";
+    return [NSString stringWithFormat:@"controller via %@ · addBatteryDeviceObserver:queue: missing · %@",
+            gControllerSource, protoInfo];
 }
 
 @end

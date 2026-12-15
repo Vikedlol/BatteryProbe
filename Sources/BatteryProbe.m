@@ -5,6 +5,8 @@
 
 static NSString *const kFrameworkPath =
     @"/System/Library/PrivateFrameworks/BatteryCenter.framework/BatteryCenter";
+static NSString *const kBTManagerPath =
+    @"/System/Library/PrivateFrameworks/BluetoothManager.framework/BluetoothManager";
 
 @implementation ProbeDevice
 @end
@@ -100,8 +102,12 @@ static NSString *gDeviceSource = @"not read yet";
     }
     Class ctrl = NSClassFromString(@"BCBatteryDeviceController");
     Class dev = NSClassFromString(@"BCBatteryDevice");
-    return [NSString stringWithFormat:@"dlopen OK · BCBatteryDeviceController: %@ · BCBatteryDevice: %@",
-            ctrl ? @"found" : @"MISSING", dev ? @"found" : @"MISSING"];
+    void *bt = dlopen(kBTManagerPath.fileSystemRepresentation, RTLD_NOW);
+    NSString *btInfo = bt ? [NSString stringWithFormat:@"BluetoothManager dlopen OK, class %@",
+                             NSClassFromString(@"BluetoothManager") ? @"found" : @"MISSING"]
+                          : @"BluetoothManager dlopen FAILED";
+    return [NSString stringWithFormat:@"dlopen OK · BCBatteryDeviceController: %@ · BCBatteryDevice: %@ · %@",
+            ctrl ? @"found" : @"MISSING", dev ? @"found" : @"MISSING", btInfo];
 }
 
 + (nullable id)controller {
@@ -149,6 +155,73 @@ static id SafeValue(id obj, NSString *key) {
     } @catch (NSException *e) {
         return [NSString stringWithFormat:@"<exception: %@>", e.name];
     }
+}
+
+/// Reads BluetoothManager.framework: connected/paired devices and every zero-argument
+/// battery/case related getter on them.
+static ProbeDevice *BluetoothManagerReport(void) {
+    ProbeDevice *pd = [ProbeDevice new];
+    pd.title = @"[BluetoothManager]";
+    pd.percent = -1;
+    NSMutableArray<NSString *> *l = [NSMutableArray array];
+    Class bmCls = NSClassFromString(@"BluetoothManager");
+    SEL shared = NSSelectorFromString(@"sharedInstance");
+    if (!bmCls || ![bmCls respondsToSelector:shared]) {
+        [l addObject:@"BluetoothManager class or +sharedInstance missing"];
+        pd.lines = l;
+        return pd;
+    }
+    id bm = ((id (*)(id, SEL))objc_msgSend)(bmCls, shared);
+    [l addObject:[NSString stringWithFormat:@"sharedInstance = %@", bm ? NSStringFromClass([bm class]) : @"nil"]];
+    if (!bm) { pd.lines = l; return pd; }
+
+    for (NSString *k in @[@"available", @"enabled", @"powered", @"connected"]) {
+        if ([bm respondsToSelector:NSSelectorFromString(k)]) {
+            [l addObject:[NSString stringWithFormat:@"%@ = %@", k, Describe(SafeValue(bm, k))]];
+        }
+    }
+
+    NSMutableArray *all = [NSMutableArray array];
+    for (NSString *k in @[@"connectedDevices", @"pairedDevices"]) {
+        if (![bm respondsToSelector:NSSelectorFromString(k)]) {
+            [l addObject:[k stringByAppendingString:@": no such method"]];
+            continue;
+        }
+        id arr = SafeValue(bm, k);
+        if ([arr isKindOfClass:[NSArray class]]) {
+            [l addObject:[NSString stringWithFormat:@"%@ count=%lu", k, (unsigned long)[(NSArray *)arr count]]];
+            for (id d in (NSArray *)arr) {
+                if (![all containsObject:d]) [all addObject:d];
+            }
+        } else {
+            [l addObject:[NSString stringWithFormat:@"%@ -> %@", k, Describe(arr)]];
+        }
+    }
+
+    for (id d in all) {
+        [l addObject:[NSString stringWithFormat:@"-- %@ (%@) %@", Describe(SafeValue(d, @"name")),
+                      Describe(SafeValue(d, @"address")), NSStringFromClass([d class])]];
+        unsigned int count = 0;
+        Method *ms = class_copyMethodList([d class], &count);
+        NSMutableArray<NSString *> *names = [NSMutableArray array];
+        for (unsigned int i = 0; i < count; i++) {
+            NSString *n = NSStringFromSelector(method_getName(ms[i]));
+            if ([n containsString:@":"]) continue;
+            NSString *lc = n.lowercaseString;
+            if (!([lc containsString:@"batter"] || [lc containsString:@"case"] || [lc isEqualToString:@"connected"])) continue;
+            char rt[64] = {0};
+            method_getReturnType(ms[i], rt, sizeof rt);
+            if (rt[0] == 0 || strchr("cCBiIsSlLqQfd@", rt[0]) == NULL) continue;
+            [names addObject:n];
+        }
+        free(ms);
+        [names sortUsingSelector:@selector(compare:)];
+        for (NSString *n in names) {
+            [l addObject:[NSString stringWithFormat:@"   %@ = %@", n, Describe(SafeValue(d, n))]];
+        }
+    }
+    pd.lines = l;
+    return pd;
 }
 
 + (NSArray<ProbeDevice *> *)devices {
@@ -218,6 +291,8 @@ static id SafeValue(id obj, NSString *key) {
         [out addObject:psc];
     }
 
+    [out addObject:BluetoothManagerReport()];
+
     // Observer call log is shown as a pseudo-device so it lands in the UI and the report.
     if (gObserver) {
         ProbeDevice *log = [ProbeDevice new];
@@ -249,7 +324,7 @@ static void AppendMethods(NSMutableString *s, Class cls, BOOL meta) {
 
 + (NSString *)classInfo {
     NSMutableString *s = [NSMutableString string];
-    for (NSString *className in @[@"BCBatteryDeviceController", @"BCBatteryDevice"]) {
+    for (NSString *className in @[@"BCBatteryDeviceController", @"BCBatteryDevice", @"BluetoothManager", @"BluetoothDevice"]) {
         Class cls = NSClassFromString(className);
         if (!cls) { [s appendFormat:@"%@: MISSING\n\n", className]; continue; }
         [s appendFormat:@"%@ : %@\n", className, NSStringFromClass(class_getSuperclass(cls))];
